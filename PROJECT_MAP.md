@@ -80,7 +80,7 @@ tests/                   pytest; fakes.py is the scripted fake model
 samples/                 customer scripts and the generated transcripts
 evals/results/           JSON reports of live eval runs and of the policy search
 .github/workflows/       CI: ruff, format check and pytest on 3.11 and 3.12, plus a Docker build
-Dockerfile               image for the terminal chat
+Dockerfile               image for the terminal chat and the public web mode
 docs/                    screenshots of the web interface
 .specs/emporio-agent/    overview, plan, progress log and the 24 specs
 ```
@@ -126,7 +126,8 @@ not read CSVs; `mcp_server.py` only knows the `Toolset`.
 - **Secrets:** `.env` is git-ignored; `.env.example` lists the variables.
 - **Customer data:** `data/customers.csv` and the SQLite file (`var/`, git-ignored) hold personal
   data. Order data is shown only after the identity check in `orders.py`; no tool accepts a
-  customer id or name. The web server listens on 127.0.0.1 and refuses other Host and Origin values.
+  customer id or name. The web server listens on 127.0.0.1 and refuses other Host and Origin values, unless
+  `--public-origin` is set (then: only that Origin, one conversation per visitor, capped calls).
 
 ## 10. Observability
 
