@@ -707,3 +707,97 @@ def test_the_store_page_hosts_the_chat_as_a_widget_and_only_the_same_origin_may_
     assert "<iframe" in store and 'src="/?embed=1"' in store and 'id="launcher"' in store
     assert (STATIC_DIR / "loja.js").is_file() and (STATIC_DIR / "loja.css").is_file()
     assert get(app, "/loja", {"Host": "evil.example"}).status == 403
+
+
+# --- public mode (behind CloudFront and a load balancer) -------------------------------------
+
+PUBLIC = "https://melo.example.cloudfront.net"
+
+
+def make_public_app(script=(), clock=lambda: 0.0):
+    env = {"EMPORIO_DB_PATH": ":memory:", "LLM_MODEL": "test/model", "EMPORIO_TODAY": "2026-03-25"}
+    client = FakeChatClient(list(script))
+    app = WebApp(
+        load_settings(env),
+        client,
+        port=8765,
+        data=DATA,
+        policies=POLICIES,
+        public_origin=PUBLIC + "/",
+        clock=clock,
+    )
+    return app, client
+
+
+def public_post(app, path, payload, cookie=None):
+    headers = {"Host": "alb.internal", "Origin": PUBLIC, "Content-Type": "application/json"}
+    if cookie:
+        headers["Cookie"] = cookie
+    return app.handle("POST", path, headers, json.dumps(payload).encode())
+
+
+def visitor_cookie(response):
+    value = dict(response.headers)["Set-Cookie"]
+    assert "HttpOnly" in value and "Secure" in value and "SameSite=Strict" in value
+    return value.split(";")[0]
+
+
+def test_public_mode_accepts_any_host_but_only_its_own_origin():
+    app, _ = make_public_app()
+    assert app.handle("GET", "/", {"Host": "10.0.1.5:8765"}, b"").status == 200
+    assert app.handle("GET", "/healthz", {"Host": "10.0.1.5:8765"}, b"").status == 200
+    evil = {
+        "Host": "alb.internal",
+        "Origin": "https://evil.example",
+        "Content-Type": "application/json",
+    }
+    assert app.handle("POST", "/api/reset", evil, b"{}").status == 403
+
+
+def test_local_mode_still_refuses_other_hosts():
+    app, _ = make_app()
+    assert get(app, "/", {"Host": "melo.example.com"}).status == 403
+
+
+def test_each_visitor_gets_their_own_conversation():
+    app, _ = make_public_app([assistant_text("Oi, Ana!"), assistant_text("Oi, Bia!")])
+    first = public_post(app, "/api/chat", {"text": "Sou a Ana"})
+    ana = visitor_cookie(first)
+    second = public_post(app, "/api/chat", {"text": "Sou a Bia"})
+    bia = visitor_cookie(second)
+    assert ana != bia
+    state_ana = body(app.handle("GET", "/api/state", {"Host": "x", "Cookie": ana}, b""))
+    state_bia = body(app.handle("GET", "/api/state", {"Host": "x", "Cookie": bia}, b""))
+    assert state_ana["session_id"] != state_bia["session_id"]
+    assert [t["user"] for t in state_ana["turns"]] == ["Sou a Ana"]
+    assert [t["user"] for t in state_bia["turns"]] == ["Sou a Bia"]
+    again = public_post(app, "/api/reset", {}, cookie=ana)
+    assert "Set-Cookie" not in dict(again.headers)
+
+
+def test_model_calls_are_capped_per_minute_for_all_visitors(monkeypatch):
+    import emporio.web.app as web_app
+
+    monkeypatch.setattr(web_app, "CHATS_PER_MINUTE", 2)
+    now = [0.0]
+    app, _ = make_public_app(
+        [assistant_text("a"), assistant_text("b"), assistant_text("c")], clock=lambda: now[0]
+    )
+    assert public_post(app, "/api/chat", {"text": "1"}).status == 200
+    assert public_post(app, "/api/chat", {"text": "2"}).status == 200
+    assert public_post(app, "/api/chat", {"text": "3"}).status == 429
+    now[0] = 61.0
+    assert public_post(app, "/api/chat", {"text": "4"}).status == 200
+
+
+def test_a_visitor_only_sees_their_own_tickets():
+    call = tool_call("c1", "open_handoff", {"category": "complaint", "summary": "Atraso da Ana"})
+    app, _ = make_public_app([assistant_calls(call), assistant_text("Chamado aberto.")])
+    first = public_post(app, "/api/chat", {"text": "Quero reclamar"})
+    assert body(first)["handoffs_open"] == 1
+    mine = {"Host": "x", "Cookie": visitor_cookie(first)}
+    assert len(body(app.handle("GET", "/api/handoffs", mine, b""))["tickets"]) == 1
+    other = app.handle("GET", "/api/handoffs", {"Host": "x"}, b"")
+    assert body(other)["tickets"] == []
+    state = body(app.handle("GET", "/api/state", {"Host": "x"}, b""))
+    assert state["handoffs_open"] == 0

@@ -27,6 +27,8 @@ deadlines, who may see an order) is computed by code, not by the model.
 - A local web chat (`emporio web`) that looks like a messaging app, with a **developer mode**
   (the "Modo dev" button) that shows how each answer was decided.
 - The same tools served to any MCP client (`emporio mcp`).
+- A public mode for the web chat, deployed on AWS (CloudFront, S3, ECS Fargate): see
+  [Public deployment on AWS](#public-deployment-on-aws).
 - In the web chat, answer cards (price, installments and stock of a product; the progress of an
   order), thumbs up or down on each answer (stored with the conversation and listed by
   `emporio feedback`), a demo store page with the chat as a widget (`/loja`), and an optional
@@ -49,13 +51,14 @@ cp .env.example .env             # Windows: copy .env.example .env
 # edit .env and set LLM_API_KEY
 emporio                          # or: python -m emporio
 emporio web                      # the same agent in the browser, http://127.0.0.1:8765
-python -m pytest -q              # about 520 tests, no API key needed
+python -m pytest -q              # about 560 tests, no API key needed
 ```
 
 The sample data ends in March 2026, so for realistic dates (delivery estimates, return windows)
 pretend it is still then: `emporio --today 2026-03-25`.
 
-With Docker (terminal chat only; the web page is not served from a container):
+With Docker (the terminal chat by default; the web page from a container needs the
+[public mode](#public-deployment-on-aws)):
 
 ```bash
 docker build -t emporio-agent .
@@ -91,6 +94,7 @@ Set in `.env` (see `.env.example`) or in the environment. Blank values count as 
 | `emporio chat --resume ID` | Continue a stored conversation. The identity check is **not** restored: the customer confirms the order again. |
 | `emporio chat --verbose` | Print every tool call and a truncated result to stderr. |
 | `emporio web [--port N] [--today D] [--no-browser]` | Open the chat in the browser, local only. See [Web interface](#web-interface). |
+| `emporio web --public-origin URL` | Serve the public site at `URL`: listens on all interfaces, one conversation per visitor, capped model calls. See [Public deployment on AWS](#public-deployment-on-aws). |
 | `emporio mcp` | Serve the nine tools to an MCP client over stdio. See [MCP server](#mcp-server). |
 | `emporio stats [--session ID]` | Turns, lookups per turn, latency (mean, median, p95), tokens and the estimated cost, from the stored measurements. |
 | `emporio sessions` | List stored conversations. |
@@ -137,7 +141,7 @@ answer also shows the tags of its sources and one line with its time, lookups an
   would sit on the store website. It follows the same local-only rules.
 - No external request and no extra dependency: a standard-library server and a page of plain HTML,
   CSS and JavaScript, so it also works offline.
-- It listens on `127.0.0.1` only and refuses requests whose host or origin is not local, because it
+- By default it listens on `127.0.0.1` only and refuses requests whose host or origin is not local, because it
   uses your API key and shows personal data. Replies are inserted as text, never as HTML.
 - For a return inside the 7-day window run `emporio web --today 2026-02-19` and use customer 7
   from "Dados de teste".
@@ -152,6 +156,39 @@ can read an order, and that state lives for the whole server process.
 ```json
 { "mcpServers": { "emporio": { "command": "emporio", "args": ["mcp"] } } }
 ```
+
+### Public deployment on AWS
+
+`emporio web --public-origin URL` runs the same chat for many visitors behind a proxy. It was deployed
+on AWS, by hand in the console, and tested with real conversations in December 2026. The hourly
+resources are switched off when nobody is using the demo.
+
+```mermaid
+flowchart LR
+  visitor([Visitor]) -->|HTTPS| cf[CloudFront]
+  cf -->|page| s3[(S3, private bucket)]
+  cf -->|/api/*| alb[Application Load Balancer]
+  subgraph vpc [VPC, two availability zones]
+    alb --> task[ECS Fargate task: this image]
+  end
+  ecr[(ECR)] -. image .-> task
+  secret[Secrets Manager] -. API key .-> task
+  task -. logs .-> logs[CloudWatch Logs]
+  task --> llm[OpenRouter]
+```
+
+- **One domain.** CloudFront serves the page from S3 and sends `/api/*` to the load balancer, so there
+  is no CORS. The API is never cached.
+- **Network.** The load balancer accepts traffic only from CloudFront's address list, and the task only
+  from the load balancer's security group.
+- **Secrets.** The API key is in Secrets Manager and is given to the container when it starts. The
+  execution role can read that one secret.
+- **Public mode.** Each visitor gets a separate conversation through an `HttpOnly` cookie and sees only
+  the tickets of that conversation. Only the site's own origin may post, and all visitors together are
+  capped at 20 messages a minute and 300 a day, to protect the API bill. `/healthz` answers the load
+  balancer.
+- **Cost choices.** There is no NAT gateway: the task has a public IP, closed by its security group. The
+  load balancer and the task cost about US$ 0.05 an hour while they run.
 
 ## Architecture
 
@@ -200,7 +237,7 @@ Rules that keep it honest:
 | Policies | The PDF is split into its 28 numbered sections. The section index is in the system prompt and `get_policy_sections` returns sections by id; `search_policies` ranks them by BM25, fused with embeddings by reciprocal rank fusion when a key is set | The manual is short, so the id lookup is exact and lets the agent cite "item 4.1"; the search covers vague questions. Embeddings are optional, lazy, cached and fall back to BM25, so the project still runs offline. On a gold set of 34 questions the search was measured (see Evaluation). Rejected: an external vector database (an account and a key, and no offline run); the `Embedder` protocol is where it would plug in. |
 | Model and provider | OpenAI-compatible client, OpenRouter, `anthropic/claude-haiku-5.5` | Reliable tool calling and good Brazilian Portuguese at about US$ 0.10 per million input tokens (OpenRouter listing, 2026-10-31); one code path serves other providers. A cheaper model was compared (see Evaluation). |
 | Interface | CLI, plus `export` and `replay` | The challenge asks for the agent, not a UI. `replay` makes the sample conversations reproducible instead of hand-written. |
-| Web interface | A small page served with the standard library, shaped as a real chat, with the reasoning moved into a developer mode | The challenge grades when the agent chooses data, policy or a person, which is easier to judge when each lookup sits next to its answer, but a customer would never see that, so it is off by default and one click away. No framework, no build step and no external request. It answers only local requests because it spends an API key and shows personal data. |
+| Web interface | A small page served with the standard library, shaped as a real chat, with the reasoning moved into a developer mode | The challenge grades when the agent chooses data, policy or a person, which is easier to judge when each lookup sits next to its answer, but a customer would never see that, so it is off by default and one click away. No framework, no build step and no external request. By default it answers only local requests because it spends an API key and shows personal data. |
 | MCP server | Written by hand over stdio, no SDK | A tools-only server needs four methods, matches the no-framework agent loop and adds no dependency. It was checked once against the official Python SDK client, which is not a dependency. |
 | Metrics | Time, lookups and tokens per turn, stored with the conversation; cost only when the prices are configured | The model price is not in the data and changes, so a printed cost that is wrong would be worse than "not configured". |
 | Long conversations | A fixed context budget (about 40 thousand characters): old tool results become a note, then the oldest whole turns are dropped | A model-written summary costs a call and can invent details. The verification state lives in code, so trimming messages cannot weaken the identity check, and the database keeps the full conversation. |
@@ -433,16 +470,17 @@ Known limits:
   except one with four messages, and a pattern check can miss a leak worded differently.
 - **The cost is only an estimate** and only when the prices are set; the project does not know them.
 - **Not connected to WhatsApp**; there is no streaming.
-- **The web page is for one person on one machine.** It holds one conversation at a time, answers
-  only local requests and is not meant to be exposed to a network. The chat was checked by hand in
+- **By default the web page is for one person on one machine.** It holds one conversation at a time and
+  answers only local requests; only `--public-origin` is meant for a network. The chat was checked by hand in
   Chrome at desktop width and at 500 px, in both themes; the developer panel as a drawer on a narrow
   screen was checked only by reading its CSS, not on a real phone. It was not tested in Firefox or
   Safari, only the card logic (`cards.js`) has automated tests, not the rest of its JavaScript, and
   messages restored after a reload show no time.
 - **The MCP server was checked with one client** (the official Python SDK), not with Claude Desktop
   or an IDE.
-- **The Docker image was built only in the CI**, on GitHub, not on the author's machine, and it
-  serves the terminal chat, not the web page.
+- **The public deployment is a demo.** It runs as a single container because conversations live in its
+  memory and its SQLite file, so a restart loses them. Traffic between CloudFront and the load balancer
+  is plain HTTP, and the setup was done by hand, not as code.
 - **The clock is read once, at startup.** A web or MCP server left running keeps the date and the
   open or closed status of the moment it started; restart it (or fix the day with `--today`).
 - **The web server handles one request at a time** (standard-library `HTTPServer`), so reloading the
@@ -450,7 +488,8 @@ Known limits:
   of a local client.
 - **The developer endpoints are not restricted.** `/api/state` returns the two fictional customers
   of "Dados de teste" and `/api/handoffs` lists the tickets of every conversation, because the
-  developer mode is part of the demo. They are meant for `127.0.0.1` only; do not expose the server.
+  developer mode is part of the demo. In public mode a visitor sees only the tickets of their own conversation, but the
+  fictional customers are still listed; do not use that mode with real customer data.
 - These last three were found in a final review of the code and left as they are, to keep the
   delivered version stable.
 
@@ -524,12 +563,12 @@ or the prompt.
 ```
 data/                    the CSVs and the manual PDF, exactly as delivered
 src/emporio/             the package (see Architecture); web/ is the browser interface, evals/ the evaluations
-tests/                   about 520 tests; tests/fakes.py is the scripted fake model
+tests/                   about 560 tests; tests/fakes.py is the scripted fake model
 samples/                 scripts (customer lines) and the generated transcripts
 docs/                    screenshots of the web interface (chat in both themes, developer mode)
 evals/results/           JSON reports of the live evaluation runs and of the policy search
 .github/workflows/       the CI (ruff, format check, pytest on 3.11 and 3.12, and a Docker build)
-Dockerfile               the image for the terminal chat
+Dockerfile               the image for the terminal chat and the public web mode
 .specs/emporio-agent/    overview, plan, progress log and the 24 specs
 PROJECT_MAP.md           stack and conventions at a glance
 ```
