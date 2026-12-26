@@ -85,10 +85,16 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--today", metavar="YYYY-MM-DD", help="pretend today is this date")
     replay.add_argument("-o", "--output", metavar="FILE")
 
-    web = commands.add_parser("web", help="open the chat in the browser (local only)")
+    web = commands.add_parser("web", help="open the chat in the browser (local by default)")
     web.add_argument("--port", type=int, default=DEFAULT_WEB_PORT, help="default: 8765")
     web.add_argument("--today", metavar="YYYY-MM-DD", help="pretend today is this date")
     web.add_argument("--no-browser", action="store_true", help="do not open the browser")
+    web.add_argument(
+        "--public-origin",
+        metavar="URL",
+        help="serve the public site at URL (e.g. https://x.cloudfront.net): listens on all "
+        "interfaces, one conversation per visitor, capped model calls",
+    )
     return parser
 
 
@@ -397,15 +403,16 @@ def _cmd_web(
     write: Callable[[str], None],
 ) -> int:
     client = client_factory(settings)  # first, so a missing key fails before anything is bound
-    app = WebApp(settings, client, port=args.port)
+    app = WebApp(settings, client, port=args.port, public_origin=args.public_origin)
+    host = "0.0.0.0" if args.public_origin else "127.0.0.1"
     try:
-        server = make_server(app, args.port)
+        server = make_server(app, args.port, host)
     except OSError as exc:
-        print(f"Could not listen on 127.0.0.1:{args.port}: {exc.strerror}", file=sys.stderr)
+        print(f"Could not listen on {host}:{args.port}: {exc.strerror}", file=sys.stderr)
         return 1
-    url = f"http://127.0.0.1:{app.port}/"
+    url = args.public_origin or f"http://127.0.0.1:{app.port}/"
     write(f"Melô está no ar em {url} (Ctrl-C para encerrar)")
-    if not args.no_browser:
+    if not args.no_browser and not args.public_origin:
         webbrowser.open(url)
     try:
         server.serve_forever()

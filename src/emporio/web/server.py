@@ -1,4 +1,4 @@
-"""A tiny HTTP server around `WebApp`. It listens on the local machine only."""
+"""A tiny HTTP server around `WebApp`. It listens on the local machine unless told otherwise."""
 
 from __future__ import annotations
 
@@ -43,8 +43,8 @@ class _Handler(BaseHTTPRequestHandler):
         pass  # one line per request would bury the useful output
 
 
-def make_server(app: WebApp, port: int) -> HTTPServer:
+def make_server(app: WebApp, port: int, host: str = HOST) -> HTTPServer:
     handler = type("Handler", (_Handler,), {"app": app})
-    server = HTTPServer((HOST, port), handler)
+    server = HTTPServer((host, port), handler)
     app.port = server.server_address[1]
     return server

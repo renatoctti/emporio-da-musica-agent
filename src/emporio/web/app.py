@@ -1,8 +1,10 @@
 """Request handling for the local web interface.
 
 No network code lives here (see `server.py`), so every route is tested by calling `handle`.
-The page is for one person on one machine: it holds one conversation at a time and answers only
-requests addressed to the local host.
+By default the page is for one person on one machine: it holds one conversation at a time and
+answers only requests addressed to the local host. With `public_origin` (the public site behind
+CloudFront and a load balancer) each visitor gets their own conversation through a cookie, only
+that origin may post, and model calls are capped for all visitors together.
 """
 
 from __future__ import annotations
@@ -10,8 +12,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
+import time
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +41,13 @@ MAX_TEXT_CHARS = 2000
 MAX_COMMENT_CHARS = 500
 MAX_RESULT_CHARS = 4000
 HIDDEN = "(oculto)"
+
+# Public mode (behind a load balancer): one conversation per visitor and a cap on model calls.
+VISITOR_COOKIE = "melo_visitor"
+_VISITOR_ID = re.compile(r"[A-Za-z0-9_-]{20,64}")
+MAX_VISITORS = 200  # oldest conversations are dropped from memory (they stay in the database)
+CHATS_PER_MINUTE = 20  # all visitors together: the cap that protects the API bill
+CHATS_PER_DAY = 300
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -322,8 +334,14 @@ class WebApp:
         port: int,
         data: StoreData | None = None,
         policies: tuple[PolicySection, ...] | None = None,
+        public_origin: str | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.settings = settings
+        self.public_origin = public_origin.rstrip("/").lower() if public_origin else None
+        self._visitors: OrderedDict[str, tuple[str, list[dict[str, Any]], Any]] = OrderedDict()
+        self._chat_times: deque[float] = deque()
+        self._clock = clock
         self.client = client
         self.port = port
         self.data = data if data is not None else load_store_data(settings.data_dir)
@@ -364,17 +382,49 @@ class WebApp:
     def _allowed_hosts(self) -> set[str]:
         return {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}
 
-    def _is_local(self, headers: Mapping[str, str]) -> bool:
+    def _accepts(self, headers: Mapping[str, str]) -> bool:
+        origin = headers.get("origin")
+        if self.public_origin:  # behind CloudFront and the load balancer the Host varies
+            return origin is None or origin.lower() == self.public_origin
         if headers.get("host", "").lower() not in self._allowed_hosts():
             return False
-        origin = headers.get("origin")
         return origin is None or origin.lower() in {f"http://{h}" for h in self._allowed_hosts()}
+
+    def _visitor_key(self, headers: Mapping[str, str]) -> tuple[str, bool]:
+        for part in headers.get("cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == VISITOR_COOKIE and _VISITOR_ID.fullmatch(value):
+                return value, False
+        return secrets.token_urlsafe(24), True
 
     def handle(self, method: str, path: str, headers: Mapping[str, str], body: bytes) -> Response:
         lowered = {k.lower(): v for k, v in headers.items()}
-        if not self._is_local(lowered):
+        if not self._accepts(lowered):
             return _error(403, "Esta página só responde no próprio computador.")
         route = unquote(path.split("?", 1)[0])
+        if route == "/healthz":
+            return _json(200, {"ok": True})
+        if not self.public_origin:  # one person on one machine: a single conversation
+            return self._route(method, route, lowered, body)
+        key, new = self._visitor_key(lowered)
+        # The server handles one request at a time, so swapping the visitor's state in is safe.
+        self._session_id, self._history, self._conversation = self._visitors.get(
+            key, (None, [], None)
+        )
+        try:
+            response = self._route(method, route, lowered, body)
+        finally:
+            if self._session_id is not None:
+                self._visitors[key] = (self._session_id, self._history, self._conversation)
+                self._visitors.move_to_end(key)
+                if len(self._visitors) > MAX_VISITORS:
+                    self._visitors.popitem(last=False)
+        if new and route.startswith("/api/"):
+            cookie = f"{VISITOR_COOKIE}={key}; Path=/; HttpOnly; Secure; SameSite=Strict"
+            response = replace(response, headers=(*response.headers, ("Set-Cookie", cookie)))
+        return response
+
+    def _route(self, method: str, route: str, headers: Mapping[str, str], body: bytes) -> Response:
         get_routes = {"/", "/loja", "/api/state", "/api/handoffs"}
         post_routes = {"/api/chat", "/api/reset", "/api/feedback"}
         if method == "GET":
@@ -387,11 +437,21 @@ class WebApp:
             )
         if method == "POST":
             if route in post_routes:
-                return self._post(route, lowered, body)
+                return self._post(route, headers, body)
             return (
                 _error(405, "Use GET.") if route in get_routes else _error(404, "Não encontrado.")
             )
         return _error(405, "Método não permitido.")
+
+    def _over_limit(self) -> bool:
+        now = self._clock()
+        while self._chat_times and now - self._chat_times[0] >= 86400:
+            self._chat_times.popleft()
+        last_minute = sum(1 for t in self._chat_times if now - t < 60)
+        if last_minute >= CHATS_PER_MINUTE or len(self._chat_times) >= CHATS_PER_DAY:
+            return True
+        self._chat_times.append(now)
+        return False
 
     def _get(self, route: str) -> Response:
         if route == "/":
@@ -463,6 +523,8 @@ class WebApp:
         text = text.strip()
         if len(text) > MAX_TEXT_CHARS:
             return _error(400, f"Use até {MAX_TEXT_CHARS} caracteres.")
+        if self.public_origin and self._over_limit():
+            return _error(429, "Muitas mensagens agora. Tente de novo daqui a pouco.")
         try:
             turn = self.conversation.reply(self._history, text)
         except Exception:  # shown to the person as a short message; the details go to the log
@@ -479,7 +541,7 @@ class WebApp:
                 "trace": [trace_item(c.name, c.arguments, c.result) for c in turn.tool_calls],
                 "metrics": as_dict(turn.metrics, self._prices()),
                 "verified": self.verified(),
-                "handoffs_open": len(self.handoffs.list_open()),
+                "handoffs_open": len(self._open_tickets()),
             },
         )
 
@@ -584,10 +646,16 @@ class WebApp:
             "session_id": self.session_id,
             "verified": self.verified(),
             "suggestions": list(SUGGESTIONS),
-            "handoffs_open": len(self.handoffs.list_open()),
+            "handoffs_open": len(self._open_tickets()),
             "test_customers": self.test_customers(),
             "turns": self.turns(),
         }
+
+    def _open_tickets(self) -> list[Any]:
+        tickets = self.handoffs.list_open()
+        if self.public_origin:  # a visitor never sees what another one wrote
+            return [t for t in tickets if t.session_id == self._session_id]
+        return tickets
 
     def tickets(self) -> list[dict[str, Any]]:
         return [
@@ -600,5 +668,5 @@ class WebApp:
                 "due_at": t.due_at.isoformat(timespec="seconds"),
                 "created_at": t.created_at.isoformat(timespec="seconds"),
             }
-            for t in self.handoffs.list_open()
+            for t in self._open_tickets()
         ]
