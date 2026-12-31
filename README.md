@@ -27,7 +27,7 @@ deadlines, who may see an order) is computed by code, not by the model.
 - A local web chat (`emporio web`) that looks like a messaging app, with a **developer mode**
   (the "Modo dev" button) that shows how each answer was decided.
 - The same tools served to any MCP client (`emporio mcp`).
-- A public mode for the web chat, deployed on AWS (CloudFront, S3, ECS Fargate): see
+- A public mode for the web chat, deployed on AWS (CloudFront, API Gateway, Lambda, DynamoDB): see
   [Public deployment on AWS](#public-deployment-on-aws).
 - In the web chat, answer cards (price, installments and stock of a product; the progress of an
   order), thumbs up or down on each answer (stored with the conversation and listed by
@@ -159,36 +159,43 @@ can read an order, and that state lives for the whole server process.
 
 ### Public deployment on AWS
 
-`emporio web --public-origin URL` runs the same chat for many visitors behind a proxy. It was deployed
-on AWS, by hand in the console, and tested with real conversations in December 2026. The hourly
-resources are switched off when nobody is using the demo.
+The same chat runs for many visitors on AWS, with no server to keep on. It was set up by hand in the
+console and tested with real conversations through the public address in December 2026.
 
 ```mermaid
 flowchart LR
   visitor([Visitor]) -->|HTTPS| cf[CloudFront]
   cf -->|page| s3[(S3, private bucket)]
-  cf -->|/api/*| alb[Application Load Balancer]
-  subgraph vpc [VPC, two availability zones]
-    alb --> task[ECS Fargate task: this image]
-  end
-  ecr[(ECR)] -. image .-> task
-  secret[Secrets Manager] -. API key .-> task
-  task -. logs .-> logs[CloudWatch Logs]
-  task --> llm[OpenRouter]
+  cf -->|/api/*| api[API Gateway, HTTP API]
+  api --> fn[Lambda: this image]
+  fn --> table[(DynamoDB: conversations, tickets, limits)]
+  ecr[(ECR)] -. image .-> fn
+  secret[Secrets Manager] -. API key .-> fn
+  fn -. logs .-> logs[CloudWatch Logs]
+  fn --> llm[OpenRouter]
 ```
 
-- **One domain.** CloudFront serves the page from S3 and sends `/api/*` to the load balancer, so there
-  is no CORS. The API is never cached.
-- **Network.** The load balancer accepts traffic only from CloudFront's address list, and the task only
-  from the load balancer's security group.
-- **Secrets.** The API key is in Secrets Manager and is given to the container when it starts. The
-  execution role can read that one secret.
+- **One domain.** CloudFront serves the page from S3 and sends `/api/*` to API Gateway, so there is no
+  CORS. The API is never cached.
+- **State.** Any copy of the function can answer any message, so the conversation is read from and
+  written to DynamoDB on every request (`dynamo.py`). Items expire after 7 days, and the table stores
+  only a hash of the visitor's cookie.
+- **Permissions.** The function's role can write its logs, read that one secret and use five item
+  actions on that one table. It cannot scan or delete the table.
 - **Public mode.** Each visitor gets a separate conversation through an `HttpOnly` cookie and sees only
   the tickets of that conversation. Only the site's own origin may post, and all visitors together are
-  capped at 20 messages a minute and 300 a day, to protect the API bill. `/healthz` answers the load
-  balancer.
-- **Cost choices.** There is no NAT gateway: the task has a public IP, closed by its security group. The
-  load balancer and the task cost about US$ 0.05 an hour while they run.
+  capped at 20 messages a minute and 300 a day, to protect the API bill. API Gateway also limits the
+  request rate.
+- **Cost.** Nothing is billed by the hour. The price is the cold start: about 5 seconds for the first
+  request after an idle period.
+
+To run it, start the image with `python -m awslambdaric` as the entry point and
+`emporio.web.aws_lambda.handler` as the command, and set `MELO_TABLE` (a table with string keys `pk` and
+`sk`, and `expires_at` as its time to live), `MELO_PUBLIC_ORIGIN`, `LLM_API_KEY_SECRET` (the secret's
+name) and `EMPORIO_DB_PATH` under `/tmp`.
+
+An earlier version ran the image as one ECS Fargate task behind a load balancer, with the conversations
+in memory. `emporio web --public-origin URL` still serves the chat that way.
 
 ## Architecture
 
@@ -478,9 +485,9 @@ Known limits:
   messages restored after a reload show no time.
 - **The MCP server was checked with one client** (the official Python SDK), not with Claude Desktop
   or an IDE.
-- **The public deployment is a demo.** It runs as a single container because conversations live in its
-  memory and its SQLite file, so a restart loses them. Traffic between CloudFront and the load balancer
-  is plain HTTP, and the setup was done by hand, not as code.
+- **The public deployment is a demo.** It was set up by hand, not as code. API Gateway waits at most
+  30 seconds, so an answer that takes longer fails, and the API's own address is public (the message
+  caps still apply there).
 - **The clock is read once, at startup.** A web or MCP server left running keeps the date and the
   open or closed status of the moment it started; restart it (or fix the day with `--today`).
 - **The web server handles one request at a time** (standard-library `HTTPServer`), so reloading the

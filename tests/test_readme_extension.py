@@ -69,7 +69,7 @@ def test_the_readme_states_the_limits_of_the_new_parts_plainly():
     for needle in (
         "never called",
         "word variants",
-        "single container",
+        "set up by hand, not as code",
         "one client",
         "real phone",
     ):

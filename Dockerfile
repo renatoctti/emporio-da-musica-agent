@@ -9,7 +9,8 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY data ./data
 # Editable, so the project root (and its data folder) is /app, as in a normal checkout.
-RUN python -m pip install --no-cache-dir -e .
+# The aws extra lets the same image run on Lambda (see the README).
+RUN python -m pip install --no-cache-dir -e ".[aws]"
 
 # Not root; the conversations and tickets live in a volume.
 RUN useradd --create-home melo && mkdir -p /data && chown melo /data

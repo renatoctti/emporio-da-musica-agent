@@ -13,7 +13,7 @@ WORKFLOW = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8
 def test_the_image_installs_the_project_with_its_data_and_starts_the_chat():
     assert DOCKERFILE.startswith("FROM python:3.12-slim")
     assert "COPY data ./data" in DOCKERFILE and "COPY src ./src" in DOCKERFILE
-    assert "pip install --no-cache-dir -e ." in DOCKERFILE
+    assert 'pip install --no-cache-dir -e ".[aws]"' in DOCKERFILE
     assert 'ENTRYPOINT ["emporio"]' in DOCKERFILE and 'CMD ["chat"]' in DOCKERFILE
 
 
