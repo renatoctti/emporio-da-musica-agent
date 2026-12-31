@@ -33,8 +33,9 @@ def start_conversation(
     policies: tuple[PolicySection, ...],
     handoffs: HandoffStore,
     session_id: str,
+    state: SessionState | None = None,
 ) -> Conversation:
-    state = SessionState()
+    state = state or SessionState()
     retriever = build_retriever(settings, policies)
     notify = make_notifier(settings.handoff_webhook_url)
     context = ToolContext(

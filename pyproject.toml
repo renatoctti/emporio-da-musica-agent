@@ -16,6 +16,12 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
     "langgraph>=1.0",
+    "boto3>=1.40",
+    "moto[dynamodb]>=5.0",
+]
+aws = [
+    "awslambdaric>=3.0",
+    "boto3>=1.40",
 ]
 graph = [
     "langgraph>=1.0",

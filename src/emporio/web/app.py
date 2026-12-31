@@ -4,7 +4,8 @@ No network code lives here (see `server.py`), so every route is tested by callin
 By default the page is for one person on one machine: it holds one conversation at a time and
 answers only requests addressed to the local host. With `public_origin` (the public site behind
 CloudFront and a load balancer) each visitor gets their own conversation through a cookie, only
-that origin may post, and model calls are capped for all visitors together.
+that origin may post, and model calls are capped for all visitors together. Those conversations live
+in memory, or in DynamoDB when a `table` is given (AWS Lambda, where many copies run at once).
 """
 
 from __future__ import annotations
@@ -26,11 +27,13 @@ from emporio.config import Settings
 from emporio.conversation import start_conversation
 from emporio.data import StoreData, load_store_data
 from emporio.db import HandoffStore, SessionStore, connect
+from emporio.dynamo import DynamoVisitor, over_limit
 from emporio.hours import STORE_HOURS, is_open, next_opening
 from emporio.llm import ChatClient
 from emporio.metrics import Prices, as_dict
 from emporio.policies import PolicySection, load_policy_sections
 from emporio.prompt import STORE_ADDRESS, STORE_EMAIL, STORE_PHONE, WEEKDAYS
+from emporio.session import SessionState
 
 log = logging.getLogger("emporio.web")
 
@@ -336,7 +339,11 @@ class WebApp:
         policies: tuple[PolicySection, ...] | None = None,
         public_origin: str | None = None,
         clock: Callable[[], float] = time.monotonic,
+        table: Any = None,
     ) -> None:
+        if table is not None and not public_origin:
+            raise ValueError("a DynamoDB table needs public_origin")
+        self._table = table
         self.settings = settings
         self.public_origin = public_origin.rstrip("/").lower() if public_origin else None
         self._visitors: OrderedDict[str, tuple[str, list[dict[str, Any]], Any]] = OrderedDict()
@@ -350,9 +357,10 @@ class WebApp:
             if policies is not None
             else load_policy_sections(settings.data_dir / POLICY_FILE)
         )
-        conn = connect(settings.db_path)
-        self.sessions = SessionStore(conn)
-        self.handoffs = HandoffStore(conn)
+        if table is None:  # with a table, each request brings its visitor's own stores
+            conn = connect(settings.db_path)
+            self.sessions: Any = SessionStore(conn)
+            self.handoffs: Any = HandoffStore(conn)
         self._session_id: str | None = None
         self._history: list[dict[str, Any]] = []
         self._conversation: Any = None
@@ -362,8 +370,17 @@ class WebApp:
         s = self.settings
         self._session_id = self.sessions.create_session(s.llm_model, s.today, s.now)
         self._history = []
+        self._resume(SessionState())
+
+    def _resume(self, state: SessionState) -> None:
         self._conversation = start_conversation(
-            s, self.client, self.data, self.policies, self.handoffs, self._session_id
+            self.settings,
+            self.client,
+            self.data,
+            self.policies,
+            self.handoffs,
+            self._session_id,
+            replace(state),
         )
 
     @property
@@ -407,22 +424,47 @@ class WebApp:
         if not self.public_origin:  # one person on one machine: a single conversation
             return self._route(method, route, lowered, body)
         key, new = self._visitor_key(lowered)
+        if self._table is not None:
+            response = self._route_stored(key, method, route, lowered, body)
+        else:
+            response = self._route_in_memory(key, method, route, lowered, body)
+        if new and route.startswith("/api/"):
+            cookie = f"{VISITOR_COOKIE}={key}; Path=/; HttpOnly; Secure; SameSite=Strict"
+            response = replace(response, headers=(*response.headers, ("Set-Cookie", cookie)))
+        return response
+
+    def _route_stored(
+        self, key: str, method: str, route: str, headers: Mapping[str, str], body: bytes
+    ) -> Response:
+        if not route.startswith("/api/"):
+            return self._route(method, route, headers, body)
+        visitor = DynamoVisitor(self._table, key)
+        self.sessions = self.handoffs = visitor
+        self._session_id, self._history, self._conversation = visitor.session_id, [], None
+        if visitor.session_id is not None:
+            self._history = visitor.load_messages(visitor.session_id)
+            self._resume(visitor.state)
+        try:
+            return self._route(method, route, headers, body)
+        finally:
+            if self._conversation is not None and self._conversation.state != visitor.state:
+                visitor.save_state(self._conversation.state)
+
+    def _route_in_memory(
+        self, key: str, method: str, route: str, headers: Mapping[str, str], body: bytes
+    ) -> Response:
         # The server handles one request at a time, so swapping the visitor's state in is safe.
         self._session_id, self._history, self._conversation = self._visitors.get(
             key, (None, [], None)
         )
         try:
-            response = self._route(method, route, lowered, body)
+            return self._route(method, route, headers, body)
         finally:
             if self._session_id is not None:
                 self._visitors[key] = (self._session_id, self._history, self._conversation)
                 self._visitors.move_to_end(key)
                 if len(self._visitors) > MAX_VISITORS:
                     self._visitors.popitem(last=False)
-        if new and route.startswith("/api/"):
-            cookie = f"{VISITOR_COOKIE}={key}; Path=/; HttpOnly; Secure; SameSite=Strict"
-            response = replace(response, headers=(*response.headers, ("Set-Cookie", cookie)))
-        return response
 
     def _route(self, method: str, route: str, headers: Mapping[str, str], body: bytes) -> Response:
         get_routes = {"/", "/loja", "/api/state", "/api/handoffs"}
@@ -444,6 +486,8 @@ class WebApp:
         return _error(405, "Método não permitido.")
 
     def _over_limit(self) -> bool:
+        if self._table is not None:
+            return over_limit(self._table, CHATS_PER_MINUTE, CHATS_PER_DAY, time.time())
         now = self._clock()
         while self._chat_times and now - self._chat_times[0] >= 86400:
             self._chat_times.popleft()
